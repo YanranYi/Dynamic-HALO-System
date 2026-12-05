@@ -1,132 +1,106 @@
-# HALO v2 — 移动车辆检测 / 跟踪 / 两车碰撞预测（第一阶段：无人机悬停）
+# HALO v2 — Moving Vehicle Detection / Tracking / Two-Car Collision Prediction (Stage 1: Hovering Drone)
 
-版本 `halo-v2 2026-11-09`。这一套替代之前所有零散脚本（track_cars*、track_both、measure_*、sweep_* 等），旧文件不用删，也不再用。
+Version `halo-v2 2026-11-09`. This suite replaces all previous scattered scripts (`track_cars*`, `track_both`, `measure_*`, `sweep_*`, etc.). Old files do not need to be deleted, but are no longer used.
 
-## 文件
+## Files
 
-| 文件 | 干什么 | 需要 |
+| File | Description | Requirements |
 |---|---|---|
-| `halo_core.py` | 全部逻辑：投影几何、三种检测器、卡尔曼跟踪、最近接近点碰撞预测、评分 | numpy, scipy |
-| `frontends.py` | 每帧流水线：检测 → (分类) → 合并 → 跟踪 → 预警 | 同上 |
-| `halo_encoder.py` | 调 HALO 自己的 RADIO 编码器算 relevancy（和 sem_gridmap 同一条路径） | GPU ~4 GB |
-| `halo_viz.py` | 画图：相机画面标注、俯视动图 | PIL |
-| `rosio.py` | ROS 消息 ↔ numpy、RViz 标记 | — |
-| `selfcheck.py` | **第一步**：检查话题、深度编码、内参、悬停、投影约定 | ROS |
-| `track_live.py` | **主程序**：实时检测跟踪 + RViz 显示 + 结束时自动评分 | ROS |
-| `capture.py` | 录帧、真值、HALO 累积网格（给 analyze 用） | ROS + sem_gridmap_node 在跑 |
-| `analyze.py` | 重算 relevancy 网格的所有测量（扣除停放车辆） | GPU |
-| `render_find.py` | find 任务的一张图: 航拍底图上叠开着的车 (绿框) 和停着的车 (青色菱形) | PIL |
-| `check_static.py` | 把静态层找到的位置和人工确认的停放车画在同一张干净航拍图上 | PIL |
-| `test_*.py` | 离线测试，已知答案的合成场景，`install.sh` 会全部跑一遍 | — |
+| `halo_core.py` | Core logic: projection geometry, three detectors, Kalman tracking, closest-point-of-approach collision prediction, scoring | numpy, scipy |
+| `frontends.py` | Per-frame pipeline: detection → (classification) → merging → tracking → warning | Same as above |
+| `halo_encoder.py` | Calls HALO's own RADIO encoder to compute relevancy (same path as `sem_gridmap`) | GPU ~4 GB |
+| `halo_viz.py` | Visualization: camera frame annotations, top-down GIF | PIL |
+| `rosio.py` | ROS messages ↔ numpy, RViz markers | — |
+| `selfcheck.py` | **Step 1**: checks topics, depth encoding, intrinsics, hovering, projection conventions | ROS |
+| `track_live.py` | **Main program**: live detection & tracking + RViz display + automatic scoring on exit | ROS |
+| `capture.py` | Records frames, ground truth, and HALO accumulated grid (for `analyze.py`) | ROS + `sem_gridmap_node` running |
+| `analyze.py` | Recomputes all measurements on the relevancy grid (excluding parked vehicles) | GPU |
+| `render_find.py` | Single image for the `find` task: aerial basemap overlaid with moving cars (green boxes) and parked cars (cyan diamonds) | PIL |
+| `check_static.py` | Plots static-layer detections alongside manually verified parked cars on the same clean aerial map | PIL |
+| `test_*.py` | Offline tests on synthetic scenes with known ground truth; `install.sh` runs all of them | — |
 
-## 四种检测前端（`--det`）
+## Four Detection Frontends (`--det`)
 
-- `hybrid` **← 要用的方法**。只用相机：帧差找"哪里在动"，HALO relevancy 判断"是不是车"。不读深度图，不靠高度。
-- `color` 只用相机：只有帧差（影子、移动的暗斑也会被当成目标，作对照）。
-- `relevancy` 只用相机：只有 HALO relevancy 阈值（停放的车也会亮，作对照）。
-- `depth` 用仿真的精确深度（现实中拿不到，只作上限参考）。
+- `hybrid` **← Recommended method**. Camera only: frame differencing finds "where something is moving", and HALO relevancy determines "whether it is a car". Does not read depth maps or rely on height.
+- `color` Camera only: frame differencing only (shadows and moving dark blobs are also treated as targets; for baseline comparison).
+- `relevancy` Camera only: HALO relevancy thresholding only (parked cars also light up; for baseline comparison).
+- `depth` Uses exact simulator depth (unavailable in reality; for upper-bound reference only).
 
-"只用相机"时地面距离取位姿里的飞行高度（平地假设），车顶 1.5 m 带来 1.25% 的比例误差，最多约 1 m。车带着影子时，跟踪点落在"车+影子"的中心，偏移约半个影子长；所有车偏移方向相同，所以两车之间的距离和碰撞预测不受影响（测试里验证过）。
+In camera-only modes, ground distance is taken from the flight altitude in the pose (flat-ground assumption). A 1.5 m car roof introduces a 1.25% scale error, at most ~1 m. When a car casts a shadow, the tracked point lands at the center of "car + shadow", offset by about half a shadow length; since all cars share the same offset direction, inter-vehicle distances and collision predictions are unaffected (verified in tests).
 
-## 运行顺序
+## Run Order
 
 ```bash
-# 0. 安装 + 离线测试（不需要 Unity）
+# 0. Install + offline tests (no Unity needed)
 mkdir -p /root/halo/v2
 tar -xzf /root/halo/halo_v2.tar.gz -C /root/halo/v2 --strip-components=1
 bash /root/halo/v2/install.sh
 
-# 1. 起仿真（照旧 tmuxp）→ Unity Play → 取消勾选 pose cmd subscriber（无人机悬停）
+# 1. Start simulation (tmuxp as usual) → Unity Play → uncheck pose cmd subscriber (drone hovers)
 source /root/ros2_ws/install/setup.bash
 cd /root/halo/v2
-python3 selfcheck.py                      # 必须没有 FAIL
+python3 selfcheck.py                      # Must have no FAIL
 
-# 2. 录数据（sem_gridmap_node 要在跑）
+# 2. Record data (sem_gridmap_node must be running)
 python3 capture.py --secs 240
 
-# 3. 停掉 HALO 建图节点（释放显存），再分析
+# 3. Stop HALO mapping node (free VRAM), then analyze
 pkill -f sem_gridmap_node
 python3 analyze.py /root/halo/v2_results/capture.npz
 
-# 4. 实时跟踪，四种前端各 240 秒
+# 4. Live tracking, 240 s for each of the four frontends
 python3 track_live.py --det hybrid --secs 240 --gif /root/halo/v2_results/hybrid.gif
 python3 track_live.py --det color --secs 240
 python3 track_live.py --det relevancy --secs 240
 python3 track_live.py --det depth --secs 240
 ```
 
-RViz：Fixed Frame = `map`；Add → By topic → `/car_tracks`（MarkerArray）和 `/car_tracks/image`（Image）。
+RViz: Fixed Frame = `map`; Add → By topic → `/car_tracks` (MarkerArray) and `/car_tracks/image` (Image).
 
-所有结果在 `/root/halo/v2_results/`。
+All results are saved in `/root/halo/v2_results/`.
 
-## 运动屏蔽建图（v2.8+，v2.11 定稿）
+## Motion-Masked Mapping (v2.8+, finalized in v2.11)
 
-EMA 语义地图会把行驶的车拖成残影（实测保留 52% 信号、残影 τ≈5.7 s）。两件套修复：
+The EMA semantic map smears moving cars into ghost trails (measured 52% signal retention, trail $\tau \approx 5.7\text{ s}$). Two-part fix:
 
-- `apply_mask_patch.py`：给 HALO 的 sem_gridmap 打补丁（有 .bak，`--revert` 一键还原）。
-  核心动作：圈内格子不写入——动的东西不进静态地图。实测 52%→33%，停放车 103% 零误伤。
-- `mask_node.py`：纯 CPU 运动检测节点，发布 `/moving_mask` 圆圈，与建图并行跑。
-  `/moving_mask_viz` 可在 RViz 里看圆柱。
+- `apply_mask_patch.py`: Patches HALO's `sem_gridmap` (creates `.bak`; `--revert` restores in one step). Core action: cells inside masked circles are not written—moving objects never enter the static map. Measured 52% → 33%, parked cars kept at 103% with zero false suppression.
+- `mask_node.py`: CPU-only motion detection node that publishes `/moving_mask` circles, running in parallel with mapping. `/moving_mask_viz` displays cylinders in RViz.
 
-两个**实验开关，实测都帮倒忙，默认关**（消融数据在论文素材里）：
-- 离场雕刻（config `enable_carving: true` 打开）：车走后清零格子当帧重写。坏在车尾的
-  特征光晕被满额写入——EMA 的慢本身就在过滤光晕。
-- 长记忆（`mask_node.py --memory 20`）：临停目标持续屏蔽。坏在跟踪换 id 留下大量
-  "墓碑圆"把路面连同残影一起冻住。车真会停红灯的场景才值得开。
+Two **experimental switches that hurt performance in testing, off by default** (ablation data is in the paper materials):
+- Departure carving (enabled via config `enable_carving: true`): zeroes out cells after a car leaves and overwrites on the current frame. Downside: feature halos behind the car get written at full weight—the slowness of EMA itself was filtering out those halos.
+- Long memory (`mask_node.py --memory 20`): keeps masking temporarily stopped targets. Downside: ID switches leave behind many "tombstone circles" that freeze the road along with ghost trails. Only worth enabling in scenes where cars actually stop at red lights.
 
-用法：`python3 apply_mask_patch.py` → 重启 sem_gridmap（日志出现 `moving-object mask: ON,
-carving: OFF`）→ `python3 mask_node.py --secs 400` 与建图并行。从旧版升级需先 `--revert`
-再重新打补丁（脚本会自己提醒）。
+Usage: `python3 apply_mask_patch.py` → restart `sem_gridmap` (log shows `moving-object mask: ON, carving: OFF`) → run `python3 mask_node.py --secs 400` alongside mapping. When upgrading from an older version, run `--revert` first before re-patching (the script will remind you).
 
-## 跟踪升级（v2.12）
+## Tracking Upgrade (v2.12)
 
-- **IMM 运动模型**（直行 + 左转 + 右转三个线性滤波器交互，外推用滤波后的航向变化率）：
-  弯道上 2.5 s 预测误差 9.3 m → 3.5 m；"对方其实在转弯"造成的假碰撞警报砍一半以上；
-  直线精度不受影响。碰撞预测自动沿弧线外推（closest_approach_tracks）。
-- **防换 id**：确认过的目标丢失后滑行 ~3 s（miss_conf），仍死掉的进 4 s 复活名单
-  （reid_s），再出现的匹配检测用**原 id** 接上——碰撞预测不用从零重来。
-  实测合成场景断观测 4 秒 id 不变（旧版必换）。
-- `track_live.py --motion cv` = 匀速预测+防换id; `--motion cv0` = 纯旧版 (消融对照)。
-- v2.13：转弯率改为航向回归 + 显著性 + 死区（直行车不再被噪声"掰弯"），并加
-  `warn_persist`（碰撞条件连续 3 帧成立才报警，闪烁的假冲突过不了）。实测 v2.12 线上
-  精确率反而低于 CV（54% vs 64%，噪声弯桥接出假碰撞），v2.13 专治此问题。
-- v2.15：持续性闸门只对"弧线对"生效（任一方在转弯才要求连续 3 帧），直线-直线对
-  即时报警（与 CV 行为一致）。线上消融显示直线对不需要闸门（精确率已达上界 91%），
-  闸门只该防弧线假设的抖动。
+- **IMM motion model** (interacting straight + left-turn + right-turn linear filters; extrapolation uses filtered yaw rate): 2.5 s prediction error on curves drops from 9.3 m → 3.5 m; false collision alarms caused by "the other car was actually turning" are cut by more than half; straight-line accuracy is unaffected. Collision prediction automatically extrapolates along arcs (`closest_approach_tracks`).
+- **ID-switch prevention**: confirmed tracks coast for ~3 s after being lost (`miss_conf`), and terminated tracks enter a 4 s resurrection list (`reid_s`). A reappearing matching detection resumes the **original ID**, so collision prediction does not restart from scratch. Verified on synthetic scenes: 4 s occlusion preserves the ID (older version always switched).
+- `track_live.py --motion cv` = constant-velocity prediction + ID-switch prevention; `--motion cv0` = pure legacy version (ablation baseline).
+- v2.13: Turn rate changed to heading regression + significance + deadband (straight-moving cars are no longer bent by noise), plus `warn_persist` (collision condition must hold for 3 consecutive frames before alarming, filtering out flickering false conflicts). Live tests showed v2.12 had lower precision than CV (54% vs 64%, noisy curves bridged false collisions); v2.13 specifically fixes this.
+- v2.15: The persistence gate applies only to "curved pairs" (3 consecutive frames required only if either car is turning); straight-straight pairs alarm immediately (matching CV behavior). Live ablations showed straight pairs do not need the gate (precision already at the 91% ceiling); the gate should only guard against curved-hypothesis jitter.
 
-## 即时屏蔽（v2.18）
+## Instant Masking (v2.18)
 
-mask_node 以前只给"确认过的跟踪"画圈（要 5 帧 ≈ 1 s），每辆车进画面的头一秒都漏进静态地图。
-现在背景差分出来的**每个前景团块**当帧就画圈（团块大小 + 2 m 余量），并且把最近 0.8 s
-的团块圈一起发，盖住 HALO 画面比我们慢的那 0.3–0.5 s。离线测试：头一秒覆盖 56% → 100%，
-停放车零误挡。消息格式不变，**HALO 补丁不用重打**。`--no-instant` 切回旧行为做对照。
-RViz 里蓝圈 = 跟踪圈，橙圈 = 即时圈。
+Previously, `mask_node` only drew circles for confirmed tracks (requiring 5 frames $\approx 1\text{ s}$), so the first second of every car entering the view leaked into the static map. Now **every foreground blob** from background subtraction gets a circle on the same frame (blob size + 2 m margin), and circles from the last 0.8 s are published together to cover the 0.3–0.5 s lag of HALO's frames behind ours. Offline test: first-second coverage 56% → 100%, zero false masking of parked cars. Message format is unchanged, so **the HALO patch does not need to be reapplied**. `--no-instant` reverts to the old behavior for comparison. In RViz: blue circles = track circles, orange circles = instant circles.
 
-## 显存修复（v2.19）
+## VRAM Fix (v2.19)
 
-v2.18 之前的补丁在"每个点"这一层删被屏蔽的点，要把约 1.2 GB 的点特征复制一份，显卡紧的时候会爆
-（CUDA out of memory）。现在改成 HALO 按格子平均之后再删被屏蔽的格子：结果逐位相同，不再复制。
-**从旧版升级必须先 `--revert` 再重新打补丁**（脚本会提醒），然后重启建图节点。
+Patches prior to v2.18 deleted masked points at the per-point level, which copied ~1.2 GB of point features and could trigger CUDA out-of-memory errors under tight VRAM. It now deletes masked cells after HALO averages by grid cell: bit-identical results with no extra copy. **When upgrading from an older version, you must run `--revert` first and re-apply the patch** (the script will remind you), then restart the mapping node.
 
-## 一条指令动静都找（v2.20）
+## Finding Both Moving and Static Objects in One Instruction (v2.20)
 
-不再按指令二选一。系统里同时有两层：**动态层**（跟踪中的运动目标）和**静态层**（停着的东西）。
-"find X" 两层都查；"find a moving X" 只查动态层；"find parked X" 只查静态层；
-"2 cars may collide" 这类关系类照旧只在动态层上算。
+No longer an either/or routing by instruction. The system maintains two layers simultaneously: the **dynamic layer** (tracked moving targets) and the **static layer** (parked/stationary objects). `"find X"` queries both layers; `"find a moving X"` queries only the dynamic layer; `"find parked X"` queries only the static layer; relational queries like `"2 cars may collide"` still run on the dynamic layer only.
 
-    python3 track_live.py --instruct "find a car" --secs 240 --gif /root/halo/v2_results/find.gif
+```bash
+python3 track_live.py --instruct "find a car" --secs 240 --gif /root/halo/v2_results/find.gif
+```
 
-静态层和跟踪共用每帧同一次编码（不额外占显存）：每格累积"像不像查询词"的分数，在动的地方
-（前景团块 + 跟踪目标，外扩一格）不累积。停着的车 = 比周围高出"周围背景到典型车分数"一半以上
-的小块；"典型车分数"直接取动态层跟踪到的运动目标的分类分数，所以不用写死阈值。
-RViz 里青色方块 = 静态层（停着的），绿/红框 = 动态层（在动的）。GIF 里青色菱形 = 停着的。
-评分：自动对照 `/root/halo/v2_results/analysis/results.json` 里人工确认的 30 辆停放车（`--parked` 可改）。
+The static layer shares the same per-frame encoding as the tracker (no extra VRAM): each cell accumulates how much it resembles the query, skipping cells where motion is present (foreground blobs + tracked targets, dilated by one cell). Parked cars = patches whose score rises more than halfway from the surrounding background toward the typical car score; the typical car score is taken directly from the classification scores of moving cars tracked in the dynamic layer, so no hardcoded threshold is needed. In RViz: cyan cubes = static layer (parked), green/red boxes = dynamic layer (moving). In GIFs: cyan diamonds = parked. Scoring automatically compares against the 30 manually verified parked cars in `/root/halo/v2_results/analysis/results.json` (configurable via `--parked`).
 
-## 静态层细网格 + 边缘口径（v2.21）
+## Fine Static Grid + Border Handling (v2.21)
 
-- 静态层默认用 2×2 切块编码（每格 2.3 m，挤在一起的车更容易分开），每 2 s 更新一次；
-  `--static-tiles 1` 退回上一版的 4.6 m 粗网格做对照。
-- 画面最外 16 像素一圈：静态层不报，评分也不算（车只露一半、也没有完整的周围可比）。
-- `--drop-bg "parking lot"`：**诊断开关**，让指定背景词不参与 autobg，用来验证"词竞争压低了
-  停车场里车的得分"。只用于对照实验，不是正式规则。
-- `check_static.py`：标题栏移到图外；边缘一圈画虚线框，里面的标注画灰圈、不计分。
+- The static layer defaults to 2×2 tiled encoding (2.3 m per cell, making closely parked cars easier to separate), updated every 2 s; `--static-tiles 1` reverts to the previous 4.6 m coarse grid for comparison.
+- Outermost 16-pixel border of the frame: excluded from static-layer reports and scoring (cars are only half-visible and lack a full neighborhood for comparison).
+- `--drop-bg "parking lot"`: **diagnostic switch** that excludes the specified background word from `autobg`, used to verify that word competition suppresses car scores in parking lots. For controlled experiments only, not a production rule.
+- `check_static.py`: title bar moved outside the image; border region outlined with a dashed box, and annotations inside it are drawn as gray circles and excluded from scoring.
